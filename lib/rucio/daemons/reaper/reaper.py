@@ -36,7 +36,7 @@ import rucio.db.sqla.util
 from rucio.db.sqla.constants import DatabaseOperationType
 from rucio.db.sqla.session import db_session
 from rucio.common.cache import MemcacheRegion
-from rucio.common.config import config_get_bool, config_get_int
+from rucio.common.config import config_get_bool, config_get_float, config_get_int
 from rucio.common.constants import RseAttr, DEFAULT_VO
 from rucio.common.exception import DatabaseException, ReplicaNotFound, ReplicaUnAvailable, ResourceTemporaryUnavailable, RSEAccessDenied, RSENotFound, RSEProtocolNotSupported, ServiceUnavailable, SourceNotFound, VONotFound
 from rucio.common.logging import setup_logging
@@ -47,7 +47,7 @@ from rucio.core.heartbeat import list_payload_counts
 from rucio.core.message import add_message
 from rucio.core.monitor import MetricManager
 from rucio.core.oidc import request_token
-from rucio.core.replica import delete_replicas, list_and_mark_unlocked_replicas
+from rucio.core.replica import delete_replicas, list_and_mark_unlocked_replicas, refresh_replicas
 from rucio.core.rse import RseData, determine_audience_for_rse, determine_scope_for_rse, list_rses
 from rucio.core.rse_expression_parser import parse_expression
 from rucio.core.rule import get_evaluation_backlog
@@ -140,17 +140,55 @@ def get_rses_to_process(
     return rses_to_process
 
 
-def delete_from_storage(heartbeat_handler, hb_payload, replicas, prot, rse_info, is_staging, auto_exclude_threshold, logger=logging.log):
+def delete_from_storage(heartbeat_handler, hb_payload, replicas, prot, rse_info, is_staging, auto_exclude_threshold, delay_seconds: int = 0, logger=logging.log):
+    """
+    Delete replicas from storage.
+
+    Other workers select replicas in BEING_DELETED state again once their updated_at is more than
+    delay_seconds old. To keep them away from the replicas being deleted here, their updated_at is
+    refreshed every time the fraction reaper.refresh_trigger_ratio (default 0.8) of delay_seconds
+    has elapsed.
+
+    :param heartbeat_handler: The heartbeat handler of this worker.
+    :param hb_payload: The heartbeat payload of this worker.
+    :param replicas: The replicas to delete, all in BEING_DELETED state.
+    :param prot: The protocol to delete with.
+    :param rse_info: The RSE information.
+    :param is_staging: True for a staging RSE, where the replicas are not deleted from storage.
+    :param auto_exclude_threshold: The number of NOACCESS errors after which the RSE is temporarily excluded.
+    :param delay_seconds: The delay after which other workers select replicas in BEING_DELETED state. 0 disables the refresh.
+    :param logger: The logger function.
+
+    :returns: The replicas deleted from storage, which the caller still has to delete from the database.
+    """
     deleted_files = []
     rse_name = rse_info['rse']
     rse_id = rse_info['id']
     noaccess_attempts = 0
     pfns_to_bulk_delete = []
+
+    refresh_interval = None
+    if delay_seconds > 0:
+        refresh_trigger_ratio = config_get_float('reaper', 'refresh_trigger_ratio', raise_exception=False, default=0.8)
+        if not 0 < refresh_trigger_ratio < 1:
+            logger(logging.WARNING, 'Invalid reaper.refresh_trigger_ratio %s, it must be between 0 and 1. Using 0.8', refresh_trigger_ratio)
+            refresh_trigger_ratio = 0.8
+        refresh_interval = delay_seconds * refresh_trigger_ratio
+    last_refresh = time.time()
+
     try:
         prot.connect()
         for replica in replicas:
             # Physical deletion
             _, _, logger = heartbeat_handler.live(payload=hb_payload)
+            if refresh_interval is not None and time.time() - last_refresh > refresh_interval:
+                # Refresh the whole chunk, not only the replicas still to delete: those already deleted from
+                # storage stay in BEING_DELETED until the caller deletes them from the database.
+                logger(logging.DEBUG, 'Refreshing updated_at of %d replicas on %s', len(replicas), rse_name)
+                if refresh_replicas(rse_id=rse_id, replicas=replicas):
+                    last_refresh = time.time()
+                else:
+                    logger(logging.WARNING, 'Failed to refresh updated_at of %d replicas on %s', len(replicas), rse_name)
             stopwatch = Stopwatch()
             deletion_dict = {'scope': replica['scope'].external,
                              'name': replica['name'],
@@ -650,7 +688,7 @@ def _run_once(
                         logger(logging.CRITICAL, 'Exception', exc_info=True)
 
                 is_staging = rse.columns['staging_area']
-                deleted_files = delete_from_storage(heartbeat_handler, hb_payload, file_replicas, prot, rse.info, is_staging, auto_exclude_threshold, logger=logger)
+                deleted_files = delete_from_storage(heartbeat_handler, hb_payload, file_replicas, prot, rse.info, is_staging, auto_exclude_threshold, delay_seconds=delay_seconds, logger=logger)
                 logger(logging.INFO, '%i files processed in %s seconds', len(file_replicas), time.time() - del_start_time)
 
                 # Then finally delete the replicas

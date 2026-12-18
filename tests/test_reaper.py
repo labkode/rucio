@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+import time
 from datetime import datetime, timedelta
+from unittest import mock
 
 import pytest
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 
 from rucio.common.exception import DataIdentifierNotFound, ReplicaNotFound
 from rucio.common.types import InternalAccount, InternalScope
@@ -26,12 +29,12 @@ from rucio.core import replica as replica_core
 from rucio.core import rse as rse_core
 from rucio.core import rule as rule_core
 from rucio.daemons.reaper.dark_reaper import reaper as dark_reaper
-from rucio.daemons.reaper.reaper import reaper
+from rucio.daemons.reaper.reaper import delete_from_storage, reaper
 from rucio.daemons.reaper.reaper import run as run_reaper
 from rucio.db.sqla import models
-from rucio.db.sqla.constants import OBSOLETE
+from rucio.db.sqla.constants import OBSOLETE, ReplicaState
 from rucio.db.sqla.models import ConstituentAssociationHistory
-from rucio.db.sqla.session import get_session, read_session
+from rucio.db.sqla.session import get_session, read_session, transactional_session
 from rucio.gateway import replica as replica_gateway
 from rucio.gateway import rse as rse_gateway
 from rucio.tests.common import rse_name_generator, skip_rse_tests_with_accounts
@@ -166,6 +169,55 @@ def test_reaper_bulk_delete(vo, caches_mock):
     reaper(once=True, rses=[], include_rses=rse_name, exclude_rses=None, chunk_size=1000, scheme='MOCK')
     reaper(once=True, rses=[], include_rses=rse_name, exclude_rses=None, chunk_size=1000, scheme='MOCK')
     assert len(list(replica_core.list_replicas(dids, rse_expression=rse_name))) == 200
+
+
+@pytest.mark.parametrize("delay_seconds, refreshed", [(1, True), (0, False)])
+def test_delete_from_storage_refreshes_replicas(rse_factory, mock_scope, root_account, message_mock, delay_seconds, refreshed):
+    """ REAPER (DAEMON): Refresh updated_at of the replicas being deleted from storage, including the ones already deleted."""
+    rse_name, rse_id = rse_factory.make_mock_rse()
+    names = ['lfn' + generate_uuid() for _ in range(3)]
+    replica_core.add_replicas(rse_id=rse_id, files=[{'scope': mock_scope, 'name': name, 'bytes': 1, 'adler32': '0cc737eb'} for name in names],
+                              account=root_account, ignore_availability=True)
+
+    @transactional_session
+    def __mark_being_deleted(updated_at, *, session=None):
+        stmt = update(
+            models.RSEFileAssociation
+        ).where(
+            and_(models.RSEFileAssociation.rse_id == rse_id,
+                 models.RSEFileAssociation.scope == mock_scope,
+                 models.RSEFileAssociation.name.in_(names))
+        ).values(
+            state=ReplicaState.BEING_DELETED,
+            updated_at=updated_at
+        )
+        session.execute(stmt)
+
+    marked_at = datetime.utcnow() - timedelta(hours=1)
+    __mark_being_deleted(marked_at)
+
+    class SlowProtocol:
+        attributes = {'scheme': 'MOCK'}
+
+        def connect(self):
+            pass
+
+        def close(self):
+            pass
+
+        def delete(self, pfn):
+            # The second and third deletions start after 0.6 s and 1.2 s, around the refresh interval of 0.8 s for delay_seconds=1
+            time.sleep(0.6)
+
+    replicas = [{'scope': mock_scope, 'name': name, 'bytes': 1, 'pfn': 'mock://localhost/' + name, 'datatype': None} for name in names]
+    heartbeat_handler = mock.Mock(**{'live.return_value': (0, 1, logging.log)})
+    rse_info = {'rse': rse_name, 'id': rse_id, 'sign_url': None}
+    deleted_files = delete_from_storage(heartbeat_handler, {}, replicas, SlowProtocol(), rse_info, False, 100, delay_seconds=delay_seconds)
+    assert len(deleted_files) == len(names)
+
+    # The replicas already deleted from storage are refreshed too, as they stay in BEING_DELETED until delete_replicas()
+    for name in names:
+        assert (replica_core.get_replica(rse_id=rse_id, scope=mock_scope, name=name)['updated_at'] > marked_at) is refreshed
 
 
 @pytest.mark.parametrize("caches_mock", [{"caches_to_mock": [
